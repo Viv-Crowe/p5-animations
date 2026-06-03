@@ -1,12 +1,8 @@
-# Vestibular System Installation — Technical Document v0.2
+# Vestibular System Installation — Technical Document v0.3
 
-## Current Focus
+## Final state (submitted ARCH3345 A3, June 2026)
 
-**Active work: nerve layer animation.**
-
-The nerve layer (bottom band) is the current development priority. The goal is a compelling, self-contained nerve animation — bioluminescent pulse propagation through a static nerve background image (`bg_neural_layer.png`) — before integrating it into the full layered scene.
-
-Everything below the "Current Focus" section describes the full installation vision. Most of it is out of scope for now but kept here for future reference.
+Three-layer visualization complete: crystal field (WebGL fluid + procedural crystals), gel layer (wave surface), nerve layer (Golgi-style background + outline animation). Face tracking via MediaPipe FaceMesh as primary interaction. Assignment submitted — further changes are post-submission.
 
 ---
 
@@ -35,32 +31,31 @@ The screen is divided into three horizontal bands, read top to bottom as a cross
 ┌─────────────────────────────────────────────┐
 │                                             │
 │                                             │
-│           CRYSTAL FIELD   (~4/6)            │
+│           CRYSTAL FIELD   (~4/6)   ✓ DONE  │
 │         [otoconia — calcium crystals]       │
-│         [OUT OF SCOPE FOR NOW]              │
+│         [WebGL fluid + procedural PNGs]     │
 │                                             │
 │                                             │
 ├─────────────────────────────────────────────┤
-│           GEL LAYER       (~1/6)            │
+│           GEL LAYER       (~1/6)   ✓ DONE  │
 │         [otolithic membrane]                │
-│         [OUT OF SCOPE FOR NOW]              │
+│         [wave surface mesh]                 │
 ├─────────────────────────────────────────────┤
-│           NERVE NETWORK   (~1/6)   ← ACTIVE │
+│           NERVE NETWORK   (~1/6)   ✓ DONE  │
 │         [hair cells + vestibular nerve]     │
+│         [Golgi bg + outline animation]      │
 └─────────────────────────────────────────────┘
 ```
 
 ---
 
-## Layer 3 — Nerve Network (ACTIVE)
+## Layer 3 — Nerve Network
 
 - Represents the hair cells and vestibular nerve fibres below the membrane
-- **Background:** static image (`assets/nerves/bg_neural_layer.png`) — Golgi/Cajal-style nerve illustration
-- **Active animation goal:** pulses of bioluminescent light travel through the network
-    - **Horizontal movement → Colour A** (cool cyan/blue — utricle)
-    - **Vertical movement → Colour B** (warm amber/gold — saccule)
-- Firing intensity / frequency scales with acceleration of movement
-- Resting state: occasional low-intensity spontaneous pulse (ambient / idle)
+- **Background:** static image (`assets/nerves/bg_neural_layer.png`) — Golgi/Cajal-style nerve illustration, colour-adjusted in Affinity
+- **Animation:** outline animation derived from Affinity mask geometry — the mask outlines became the animated element by accident and were leaned into. Masks were generated from processed Golgi plate images.
+- Face movement drives nerve animation intensity
+- Resting state: low-level idle pulse
 
 ### Assets available
 
@@ -74,19 +69,17 @@ The screen is divided into three horizontal bands, read top to bottom as a cross
 
 ### Layer 1 — Crystal Field (top ~67%)
 
-- Filled with extended microscope imagery of otoconia (calcium carbonate crystals)
-- Source: existing microscope images, extended via Photoshop Generative Fill and/or AI generation
-- Crystals drift and shift subtly in resting state (slow parallax / breathing motion)
-- On lateral acceleration: crystals slide in the direction of movement
-- On vertical acceleration: crystals don't move (distant)
+- Procedurally generated crystal sprites (`crystal-library.js`, rendered to PNGs in `assets/stones/`)
+- Crystal geometry derived from AI-assisted analysis of SEM micrograph (see `docs/a3-ai-appendix.md`)
+- Crystals float in a WebGL fluid simulation (`fluid/`) — particles move through 3D simulated flow
+- 3D box placed at distance to avoid close-up rendering artifacts (Z=20, W=111 × H=2 × D=38)
+- Face position drives fluid force input
 
 ### Layer 2 — Gel Layer (middle ~17%)
 
-- Represents the gelatinous otolithic membrane the crystals sit within
-- Visual: semi-transparent, viscous, slightly refractive layer
-- Behaviour: deforms in response to crystal movement above — lags behind, slow recovery
-- Could be rendered as a spring-mesh or Verlet cloth simulation
-- Resting state: very slow undulation
+- Wave surface mesh (`WaveSurface.js`) — bell curve deformation driven by face acceleration
+- Asymmetric shape: steeper leading edge, longer trailing tail (mimics physical gel compression/stretch)
+- Background idle wave persists when no motion detected
 
 ### Interaction Design — MediaPipe FaceMesh
 
@@ -157,14 +150,15 @@ With two participants, each face tracked independently:
 |---|---|---|
 |P1|Static layout: crystal image, placeholder gel + nerve bands|done|
 |P2|MediaPipe integration: face position + velocity|done|
-|P3|Crystal layer responds to lateral movement|done (gel surface branch)|
-|P4|**Nerve firing animation — two-colour axis differentiation**|**← active**|
-|P5|Gel layer deformation (basic spring mesh)|future|
-|P6|Vertical movement + saccule firing colour|future|
-|P7|Resting state animations + idle nerve pulses|future|
-|P8|Performance optimisation + camera calibration|future|
+|P3|Crystal layer responds to lateral movement|done|
+|P4|Nerve layer animation|done (outline approach — see description above)|
+|P5|Gel layer deformation — bell curve wave surface|done|
+|P6|Two-colour axis differentiation (utricle/saccule)|future|
+|P7|Full resting state polish|future|
+|P8|Performance optimisation + camera calibration for installation|future|
 
 ---
 
-_Document version: 0.2 — updated to reflect active nerve animation focus_  
+_Document version: 0.3 — updated to final submission state (June 2026)_  
+_v0.2: nerve layer active development_  
 _v0.1: initial design conversations_

@@ -31,9 +31,11 @@ This pipeline — using one AI pass to translate a visual reference into a struc
 
 **Coding assistance — Claude Code**
 
-Claude Code (Anthropic's CLI tool) was used across several development sessions for implementation help and debugging. Specific areas included face tracking integration, WebGL 3D space placement and parameter tuning, fluid simulation setup, nerve layer animation, and general debugging. Session transcripts were not individually preserved. The design decisions throughout — what the piece represents, how interaction works, which approaches to pursue and which to abandon — were made by me; Claude Code was used to accelerate implementation of those decisions.
+Claude Code (Anthropic's CLI tool) was used throughout development for implementation, debugging, and iteration across most features of the visualization. Due to a technical error on my part, the session transcripts were not saved and cannot be recovered.
 
-The project history in Section 3 documents the major iterations and what changed at each stage, including approaches that were tried and discarded.
+The most significant sustained use was the development of a custom control UI (`DevUI.js`), toggled on and off with the spacebar. I directed Claude Code to build and iteratively refine this panel so I could adjust algorithm parameters — fluid dynamics, crystal count and scale, 3D box placement, face tracking sensitivity, nerve layer timing — in real time without touching the code directly. This served two purposes: it let me learn how each part of the algorithm actually worked by seeing the effect of parameters live, and it gave me a design environment that evolved alongside the piece. Features were added to the panel as the piece grew, and the panel abstracted away a lot of the technical detail involved in maintaining an adaptable codebase.
+
+In practice this meant I was directing Claude Code to build the scaffolding and tooling around the piece while I focused on visual and interactive design decisions — what the parameters should be, how the layers should feel, what was worth iterating on. All design judgements were mine; Claude Code was used to implement them and to keep the codebase navigable.
 
 ---
 
@@ -129,17 +131,5 @@ A heavily rounded hexagonal barrel — like a vitamin capsule crossed with a wel
 Full response transcript not recovered. The AI produced a p5.js drawing function implementing the hexagonal barrel geometry, polar asymmetry, and randomised parameter ranges described in the specification. This code was then integrated into the visualization and adjusted — crystal scale, count, and behaviour under the fluid simulation were tuned manually to suit the piece.
 
 ---
-
-### Coding assistance — Claude Code sessions
-
-[FILL: Either paste a share link to your Claude Code sessions (if shareable via claude.ai), or write a summary of the areas where AI assistance was used — e.g.:
-
-- Face tracking integration: prompts to identify landmarks and map to layer displacement
-- WebGL/3D box placement: debugging the close-up artifact and tuning the box parameters
-- Fluid simulation setup: integrating the fluid library with the crystal layer
-- Nerve layer animation: debugging the Affinity mask pipeline and outline animation
-- General debugging throughout
-
-If no transcripts are available, state this explicitly and describe the nature of the assistance.]
 
 ---
