@@ -9,16 +9,23 @@ new p5((p) => {
   const MIN_CONFIDENCE = 0.5;
 
   // Rain
-  const BALL_RADIUS = 6;
+  const BALL_RADIUS = 3;
   const MAX_BALLS = 300;        // performance cap
-  const SPAWN_PER_FRAME = 2;
+  const SPAWN_PER_FRAME = 1;
   const NOISE_SCALE = 0.005;    // spatial scale of the Perlin drift field
   const NOISE_TIME = 0.0004;    // how fast the drift field changes (per ms)
-  const NOISE_FORCE = 0.0005;   // max sideways push per unit mass (gravity is 0.001)
+  const NOISE_FORCE = 0.0005;   // max sideways push per unit mass (gravity is 0.0005 at GRAVITY 0.5)
+  const GRAVITY = 0.3;          // Matter default is 1
 
+  // MoveNet keypoints 0-4 are the face (nose, eyes, ears); only body keypoints are used.
+  const FIRST_BODY_KEYPOINT = 5;
   const SKELETON_CONNECTIONS = [
-    [0,1],[0,2],[1,3],[2,4],[5,6],[5,7],[7,9],[6,8],[8,10],
-    [5,11],[6,12],[11,12],[11,13],[13,15],[12,14],[14,16],
+    // torso
+    [5,6],[5,11],[6,12],[11,12],
+    // arms
+    [5,7],[7,9],[6,8],[8,10],
+    // legs
+    [11,13],[13,15],[12,14],[14,16],
   ];
 
   let video;
@@ -78,7 +85,7 @@ new p5((p) => {
   p.setup = () => {
     p.createCanvas(W, H);
 
-    engine = Matter.Engine.create();
+    engine = Matter.Engine.create({ gravity: { y: GRAVITY } });
     bones = SKELETON_CONNECTIONS.map(() => ({
       body: Matter.Bodies.rectangle(0, 0, 1, BONE_THICKNESS, { isStatic: true }),
       length: 1,
@@ -144,7 +151,7 @@ new p5((p) => {
     if (!pose) return;
     p.fill(57, 255, 20);
     p.noStroke();
-    for (const kp of pose.keypoints) {
+    for (const kp of pose.keypoints.slice(FIRST_BODY_KEYPOINT)) {
       if (kp.confidence > MIN_CONFIDENCE) p.circle(kp.x, kp.y, 12);
     }
   }
