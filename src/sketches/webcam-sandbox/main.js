@@ -34,6 +34,13 @@ new p5((p) => {
   // so there's no hollow inside for balls to get trapped in.
   const TORSO_KEYPOINTS = [5, 6, 12, 11];
   const MIN_TORSO_AREA = 100;   // px². Smaller (e.g. side-on, collapsed) torsos are dropped
+  // Head is a solid circle centred on the visible face keypoints (nose, eyes, ears)
+  const HEAD_KEYPOINTS = [0, 1, 2, 3, 4];
+  const EARS = [3, 4];
+  const HEAD_RADIUS_PER_EAR_GAP = 0.75;      // radius as a fraction of ear-to-ear distance
+  const HEAD_RADIUS_PER_SHOULDER_GAP = 0.35; // fallback when both ears aren't visible
+  const HEAD_RADIUS_MIN = 10;
+  const HEAD_RADIUS_MAX = 150;
   // Arm and leg bones
   const SKELETON_CONNECTIONS = [
     // arms
@@ -69,6 +76,8 @@ new p5((p) => {
   let balls = [];
   // Solid torso body; its vertices are rebuilt every frame from the smoothed keypoints
   let torso = { body: null, inWorld: false };
+  // Solid head circle; moved and rescaled every frame
+  let head = { body: null, radius: 50, inWorld: false };
 
   function spawnBalls() {
     for (let i = 0; i < SPAWN_PER_FRAME && balls.length < MAX_BALLS; i++) {
@@ -125,6 +134,8 @@ new p5((p) => {
       inWorld: false,
     }));
     torso.body = Matter.Bodies.rectangle(0, 0, 1, 1, { isStatic: true });
+    // Created at radius 50 so Matter gives it its full 25 sides; it is rescaled every frame
+    head.body = Matter.Bodies.circle(0, 0, 50, { isStatic: true });
 
     bodyPose = ml5.bodyPose("MoveNet", { flipped: true, modelType: MODEL_TYPE }, () => {
       modelReady = true;
@@ -262,6 +273,62 @@ new p5((p) => {
     }
   }
 
+  // Place the head circle on the visible face keypoints. Size comes from the ear gap,
+  // falling back to shoulder width (e.g. when side-on and one ear is hidden).
+  function updateHead() {
+    const face = HEAD_KEYPOINTS.map((i) => smoothed[i]).filter((kp) => kp.visible);
+    if (face.length === 0) {
+      if (head.inWorld) { Matter.Composite.remove(engine.world, head.body); head.inWorld = false; }
+      return;
+    }
+
+    const dist = (a, b) => Math.hypot(a.x - b.x, a.y - b.y);
+    const [earL, earR] = EARS.map((i) => smoothed[i]);
+    const [shL, shR] = [smoothed[5], smoothed[6]];
+
+    let centre, radius;
+    if (earL.visible && earR.visible) {
+      centre = { x: (earL.x + earR.x) / 2, y: (earL.y + earR.y) / 2 };
+      radius = dist(earL, earR) * HEAD_RADIUS_PER_EAR_GAP;
+    } else {
+      centre = {
+        x: face.reduce((sum, kp) => sum + kp.x, 0) / face.length,
+        y: face.reduce((sum, kp) => sum + kp.y, 0) / face.length,
+      };
+      radius = shL.visible && shR.visible ? dist(shL, shR) * HEAD_RADIUS_PER_SHOULDER_GAP : 40;
+    }
+    radius = Math.min(HEAD_RADIUS_MAX, Math.max(HEAD_RADIUS_MIN, radius));
+
+    Matter.Body.scale(head.body, radius / head.radius, radius / head.radius);
+    Matter.Body.setStatic(head.body, true); // scale() recomputes mass; restore infinite static mass
+    head.radius = radius;
+    Matter.Body.setPosition(head.body, centre);
+
+    if (!head.inWorld) { Matter.Composite.add(engine.world, head.body); head.inWorld = true; }
+
+    // Same idea as the torso: pop out any ball the head moves or grows over
+    for (const ball of balls) {
+      const dx = ball.position.x - centre.x;
+      const dy = ball.position.y - centre.y;
+      const d = Math.hypot(dx, dy);
+      if (d >= radius) continue;
+      const nx = d > 1e-6 ? dx / d : 0;
+      const ny = d > 1e-6 ? dy / d : -1; // dead centre: pop out the top
+      Matter.Body.setPosition(ball, {
+        x: centre.x + nx * (radius + BALL_RADIUS + 0.5),
+        y: centre.y + ny * (radius + BALL_RADIUS + 0.5),
+      });
+      Matter.Body.setVelocity(ball, { x: 0, y: 0 });
+    }
+  }
+
+  function drawHead() {
+    if (!head.inWorld) return;
+    p.fill(255);
+    p.noStroke();
+    p.circle(head.body.position.x, head.body.position.y, head.radius * 2);
+  }
+
   function drawTorso() {
     if (!torso.inWorld) return;
     p.fill(255);
@@ -298,6 +365,7 @@ new p5((p) => {
     updateBones();
     spawnBalls();
     updateTorso();
+    updateHead();
     applyNoiseDrift();
     // Cap the step so a slow frame doesn't let balls tunnel through bones
     Matter.Engine.update(engine, Math.min(p.deltaTime, 1000 / 60));
@@ -305,6 +373,7 @@ new p5((p) => {
 
     drawBalls();
     drawTorso();
+    drawHead();
     drawBones();
     drawJoints();
 
