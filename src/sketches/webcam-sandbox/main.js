@@ -348,16 +348,20 @@ new p5((p) => {
     Matter.Engine.update(engine, Math.min(p.deltaTime, 1000 / 60));
     cullBalls();
 
+    // Draw the webcam frame in BOTH views. The <video> element is display:none, and Chrome
+    // can stop delivering fresh frames from a hidden video that nothing reads, which leaves
+    // the pose model detecting on a stale frame. Drawing it every frame keeps it live.
+    p.background(20);
+    if (cameraReady) p.image(video, 0, 0, W, H);
+
     if (viewMode === "live") {
-      p.background(0);
+      p.background(0); // cover the webcam: live view shows only the balls
       drawBalls();
       return;
     }
 
     outline = traceOutline(parts, { cell: OUTLINE_CELL, blend: OUTLINE_BLEND, smoothing: OUTLINE_SMOOTHING });
 
-    p.background(20);
-    if (cameraReady) p.image(video, 0, 0, W, H);
     drawOutline();
     drawBalls();
     drawSkeleton();
