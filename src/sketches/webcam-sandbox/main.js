@@ -2,11 +2,11 @@ import p5 from "p5";
 import ml5 from "ml5";
 import Matter from "matter-js";
 import { OneEuroFilter } from "./oneEuroFilter.js";
+import { bodyDistance, bodyNormal, convexHull, partColliderPoints, polygonArea, traceOutline } from "./bodyShape.js";
 
 new p5((p) => {
   const W = 640;
   const H = 480;
-  const BONE_THICKNESS = 8;
 
   // Pose stabilisation
   // SINGLEPOSE_THUNDER is the most accurate MoveNet model (slower than the default MULTIPOSE_LIGHTNING).
@@ -28,21 +28,29 @@ new p5((p) => {
   const NOISE_FORCE = 0.00005;   // max sideways push per unit mass (gravity is 0.0005 at GRAVITY 0.5)
   const GRAVITY = 0.3;          // Matter default is 1
 
-  // MoveNet keypoints 0-4 are the face (nose, eyes, ears); only body keypoints are used.
+  // MoveNet keypoints 0-4 are the face (nose, eyes, ears); only body keypoints get joint dots.
   const FIRST_BODY_KEYPOINT = 5;
-  // Torso is one solid convex polygon (shoulders + hips) rather than four bones,
-  // so there's no hollow inside for balls to get trapped in.
+
+  // Body shape: rounded convex parts that are both the Matter colliders and the drawn outline
+  const LIMB_RADIUS = 9;        // px. Half the thickness of arms and legs
+  const TORSO_ROUNDING = 8;     // px. Corner radius grown onto the shoulder/hip polygon
+  const NECK_RADIUS_PER_HEAD = 0.45; // neck thickness relative to head radius
+  const OUTLINE_CELL = 6;       // px. Marching-squares grid spacing for the outline
+  const OUTLINE_BLEND = 12;     // px. How softly parts merge in the drawn outline (0 = hard union)
+  const OUTLINE_SMOOTHING = 2;  // Chaikin corner-cutting passes on the outline
+
+  // Torso: convex hull of shoulders + hips, valid in any orientation (upside down, side-on...)
   const TORSO_KEYPOINTS = [5, 6, 12, 11];
   const MIN_TORSO_AREA = 100;   // px². Smaller (e.g. side-on, collapsed) torsos are dropped
-  // Head is a solid circle centred on the visible face keypoints (nose, eyes, ears)
+  // Head: circle centred on the visible face keypoints
   const HEAD_KEYPOINTS = [0, 1, 2, 3, 4];
   const EARS = [3, 4];
   const HEAD_RADIUS_PER_EAR_GAP = 0.75;      // radius as a fraction of ear-to-ear distance
   const HEAD_RADIUS_PER_SHOULDER_GAP = 0.35; // fallback when both ears aren't visible
   const HEAD_RADIUS_MIN = 10;
   const HEAD_RADIUS_MAX = 150;
-  // Arm and leg bones
-  const SKELETON_CONNECTIONS = [
+  // Limbs
+  const LIMB_CONNECTIONS = [
     // arms
     [5,7],[7,9],[6,8],[8,10],
     // legs
@@ -75,14 +83,13 @@ new p5((p) => {
   let lastFilteredTime = 0;
 
   let engine;
-  // One static Matter body per skeleton connection, moved each frame to follow the pose.
-  // { body, length, inWorld }
-  let bones = [];
   let balls = [];
-  // Solid torso body; its vertices are rebuilt every frame from the smoothed keypoints
-  let torso = { body: null, inWorld: false };
-  // Solid head circle; moved and rescaled every frame
-  let head = { body: null, radius: 50, inWorld: false };
+  // Body parts for this frame (see bodyShape.js), rebuilt from the smoothed keypoints
+  let parts = [];
+  // Outline loops for drawing
+  let outline = [];
+  // Static Matter colliders, one per part slot, reused between frames: Map(slotName -> { body, inWorld })
+  const colliders = new Map();
 
   function spawnBalls() {
     for (let i = 0; i < SPAWN_PER_FRAME && balls.length < MAX_BALLS; i++) {
@@ -133,15 +140,6 @@ new p5((p) => {
     p.createCanvas(W, H);
 
     engine = Matter.Engine.create({ gravity: { y: GRAVITY } });
-    bones = SKELETON_CONNECTIONS.map(() => ({
-      body: Matter.Bodies.rectangle(0, 0, 1, BONE_THICKNESS, { isStatic: true }),
-      length: 1,
-      inWorld: false,
-    }));
-    torso.body = Matter.Bodies.rectangle(0, 0, 1, 1, { isStatic: true });
-    // Created at radius 50 so Matter gives it its full 25 sides; it is rescaled every frame
-    head.body = Matter.Bodies.circle(0, 0, 50, { isStatic: true });
-
     bodyPose = ml5.bodyPose("MoveNet", { flipped: true, modelType: MODEL_TYPE }, () => {
       modelReady = true;
       if (cameraReady) { statusMessage = ""; startDetection(); }
@@ -192,165 +190,121 @@ new p5((p) => {
     });
   }
 
-  // Move, rotate and stretch each bone body to match the smoothed pose.
-  // Bones whose keypoints aren't visible are taken out of the world.
-  function updateBones() {
-    SKELETON_CONNECTIONS.forEach(([a, b], i) => {
-      const bone = bones[i];
-      const kpA = smoothed[a];
-      const kpB = smoothed[b];
+  // ---- Body parts --------------------------------------------------------------
 
-      if (!kpA.visible || !kpB.visible) {
-        if (bone.inWorld) { Matter.Composite.remove(engine.world, bone.body); bone.inWorld = false; }
-        return;
-      }
-
-      const len = Math.max(1, Math.hypot(kpB.x - kpA.x, kpB.y - kpA.y));
-      const angle = Math.atan2(kpB.y - kpA.y, kpB.x - kpA.x);
-
-      // Scale along the bone's own axis: unrotate, stretch, rotate back.
-      Matter.Body.setAngle(bone.body, 0);
-      Matter.Body.scale(bone.body, len / bone.length, 1);
-      Matter.Body.setStatic(bone.body, true); // scale() recomputes mass; restore infinite static mass
-      bone.length = len;
-      Matter.Body.setAngle(bone.body, angle);
-      Matter.Body.setPosition(bone.body, { x: (kpA.x + kpB.x) / 2, y: (kpA.y + kpB.y) / 2 });
-
-      if (!bone.inWorld) { Matter.Composite.add(engine.world, bone.body); bone.inWorld = true; }
-    });
-  }
-
-  // Rebuild the torso polygon from whichever shoulder/hip keypoints are visible.
-  // Taking the convex hull keeps it a valid convex shape in any orientation
-  // (upside down, side-on, or left/right swapped), which Matter needs for collisions.
-  function updateTorso() {
-    const points = TORSO_KEYPOINTS
-      .map((i) => smoothed[i])
-      .filter((kp) => kp.visible)
-      .map(({ x, y }) => ({ x, y }));
-
-    const hull = points.length >= 3 ? Matter.Vertices.hull(points) : null;
-    if (!hull || hull.length < 3 || Matter.Vertices.area(hull) < MIN_TORSO_AREA) {
-      if (torso.inWorld) { Matter.Composite.remove(engine.world, torso.body); torso.inWorld = false; }
-      return;
-    }
-
-    Matter.Vertices.clockwiseSort(hull);
-    Matter.Body.setVertices(torso.body, hull);
-    Matter.Body.setStatic(torso.body, true); // setVertices() recomputes mass; restore infinite static mass
-    Matter.Body.setPosition(torso.body, Matter.Vertices.centre(hull));
-
-    if (!torso.inWorld) { Matter.Composite.add(engine.world, torso.body); torso.inWorld = true; }
-
-    ejectBallsFromTorso();
-  }
-
-  // If the torso moves or grows over a ball, put the ball straight back outside the nearest edge
-  // instead of leaving the physics solver to slowly push it out.
-  function ejectBallsFromTorso() {
-    const verts = torso.body.vertices;
-    const centre = torso.body.position;
-    for (const ball of balls) {
-      if (!Matter.Vertices.contains(verts, ball.position)) continue;
-
-      // Nearest point on the polygon's boundary
-      let best = null;
-      for (let i = 0; i < verts.length; i++) {
-        const a = verts[i];
-        const b = verts[(i + 1) % verts.length];
-        const abx = b.x - a.x, aby = b.y - a.y;
-        const t = Math.max(0, Math.min(1,
-          ((ball.position.x - a.x) * abx + (ball.position.y - a.y) * aby) / (abx * abx + aby * aby)));
-        const q = { x: a.x + abx * t, y: a.y + aby * t };
-        const d = Math.hypot(ball.position.x - q.x, ball.position.y - q.y);
-        if (!best || d < best.d) best = { q, d };
-      }
-
-      // Push outward: away from the ball's centre, or away from the torso centre if they coincide
-      let dx = best.q.x - ball.position.x, dy = best.q.y - ball.position.y;
-      if (best.d < 1e-6) { dx = best.q.x - centre.x; dy = best.q.y - centre.y; }
-      const len = Math.hypot(dx, dy) || 1;
-      Matter.Body.setPosition(ball, {
-        x: best.q.x + (dx / len) * (BALL_RADIUS + 0.5),
-        y: best.q.y + (dy / len) * (BALL_RADIUS + 0.5),
-      });
-      Matter.Body.setVelocity(ball, { x: 0, y: 0 });
-    }
-  }
-
-  // Place the head circle on the visible face keypoints. Size comes from the ear gap,
-  // falling back to shoulder width (e.g. when side-on and one ear is hidden).
-  function updateHead() {
-    const face = HEAD_KEYPOINTS.map((i) => smoothed[i]).filter((kp) => kp.visible);
-    if (face.length === 0) {
-      if (head.inWorld) { Matter.Composite.remove(engine.world, head.body); head.inWorld = false; }
-      return;
-    }
-
+  // Build this frame's body parts from the smoothed keypoints. Each part gets a slot name
+  // so it keeps the same Matter collider from frame to frame.
+  function buildParts() {
+    const kp = (i) => smoothed[i];
     const dist = (a, b) => Math.hypot(a.x - b.x, a.y - b.y);
-    const [earL, earR] = EARS.map((i) => smoothed[i]);
-    const [shL, shR] = [smoothed[5], smoothed[6]];
+    const result = [];
 
-    let centre, radius;
-    if (earL.visible && earR.visible) {
-      centre = { x: (earL.x + earR.x) / 2, y: (earL.y + earR.y) / 2 };
-      radius = dist(earL, earR) * HEAD_RADIUS_PER_EAR_GAP;
-    } else {
-      centre = {
-        x: face.reduce((sum, kp) => sum + kp.x, 0) / face.length,
-        y: face.reduce((sum, kp) => sum + kp.y, 0) / face.length,
-      };
-      radius = shL.visible && shR.visible ? dist(shL, shR) * HEAD_RADIUS_PER_SHOULDER_GAP : 40;
+    // Limbs
+    LIMB_CONNECTIONS.forEach(([a, b]) => {
+      if (kp(a).visible && kp(b).visible) {
+        result.push({ slot: `limb${a}-${b}`, type: "capsule", a: kp(a), b: kp(b), r: LIMB_RADIUS });
+      }
+    });
+
+    // Torso
+    const torsoPts = TORSO_KEYPOINTS.map(kp).filter((k) => k.visible).map(({ x, y }) => ({ x, y }));
+    const hull = torsoPts.length >= 3 ? convexHull(torsoPts) : [];
+    if (hull.length >= 3 && polygonArea(hull) >= MIN_TORSO_AREA) {
+      result.push({ slot: "torso", type: "poly", points: hull, r: TORSO_ROUNDING });
     }
-    radius = Math.min(HEAD_RADIUS_MAX, Math.max(HEAD_RADIUS_MIN, radius));
 
-    Matter.Body.scale(head.body, radius / head.radius, radius / head.radius);
-    Matter.Body.setStatic(head.body, true); // scale() recomputes mass; restore infinite static mass
-    head.radius = radius;
-    Matter.Body.setPosition(head.body, centre);
+    // Head (+ neck joining it to the shoulders so the outline is one shape)
+    const face = HEAD_KEYPOINTS.map(kp).filter((k) => k.visible);
+    if (face.length > 0) {
+      const [earL, earR] = EARS.map(kp);
+      const [shL, shR] = [kp(5), kp(6)];
+      let c, r;
+      if (earL.visible && earR.visible) {
+        c = { x: (earL.x + earR.x) / 2, y: (earL.y + earR.y) / 2 };
+        r = dist(earL, earR) * HEAD_RADIUS_PER_EAR_GAP;
+      } else {
+        c = {
+          x: face.reduce((sum, k) => sum + k.x, 0) / face.length,
+          y: face.reduce((sum, k) => sum + k.y, 0) / face.length,
+        };
+        r = shL.visible && shR.visible ? dist(shL, shR) * HEAD_RADIUS_PER_SHOULDER_GAP : 40;
+      }
+      r = Math.min(HEAD_RADIUS_MAX, Math.max(HEAD_RADIUS_MIN, r));
+      result.push({ slot: "head", type: "circle", c, r });
 
-    if (!head.inWorld) { Matter.Composite.add(engine.world, head.body); head.inWorld = true; }
+      if (shL.visible && shR.visible) {
+        const neckBase = { x: (shL.x + shR.x) / 2, y: (shL.y + shR.y) / 2 };
+        result.push({ slot: "neck", type: "capsule", a: c, b: neckBase, r: r * NECK_RADIUS_PER_HEAD });
+      }
+    }
 
-    // Same idea as the torso: pop out any ball the head moves or grows over
+    return result;
+  }
+
+  // Point each part's static Matter body at its new shape; remove colliders for parts not seen.
+  function updateColliders() {
+    const active = new Set();
+    for (const part of parts) {
+      active.add(part.slot);
+      let col = colliders.get(part.slot);
+      if (!col) {
+        col = { body: Matter.Bodies.rectangle(0, 0, 1, 1, { isStatic: true }), inWorld: false };
+        colliders.set(part.slot, col);
+      }
+
+      const verts = partColliderPoints(part);
+      Matter.Vertices.clockwiseSort(verts);
+      Matter.Body.setVertices(col.body, verts);
+      Matter.Body.setStatic(col.body, true); // setVertices() recomputes mass; restore infinite static mass
+      Matter.Body.setPosition(col.body, Matter.Vertices.centre(verts));
+
+      if (!col.inWorld) { Matter.Composite.add(engine.world, col.body); col.inWorld = true; }
+    }
+    for (const [slot, col] of colliders) {
+      if (!active.has(slot) && col.inWorld) { Matter.Composite.remove(engine.world, col.body); col.inWorld = false; }
+    }
+  }
+
+  // If the body moves or grows over a ball, put the ball straight back outside the surface
+  // instead of leaving the physics solver to slowly push it out (or trap it).
+  function ejectBallsFromBody() {
+    if (parts.length === 0) return;
     for (const ball of balls) {
-      const dx = ball.position.x - centre.x;
-      const dy = ball.position.y - centre.y;
-      const d = Math.hypot(dx, dy);
-      if (d >= radius) continue;
-      const nx = d > 1e-6 ? dx / d : 0;
-      const ny = d > 1e-6 ? dy / d : -1; // dead centre: pop out the top
+      const { x, y } = ball.position;
+      const d = bodyDistance(parts, x, y);
+      if (d >= 0) continue;
+      const n = bodyNormal(parts, x, y);
       Matter.Body.setPosition(ball, {
-        x: centre.x + nx * (radius + BALL_RADIUS + 0.5),
-        y: centre.y + ny * (radius + BALL_RADIUS + 0.5),
+        x: x + n.x * (-d + BALL_RADIUS + 0.5),
+        y: y + n.y * (-d + BALL_RADIUS + 0.5),
       });
       Matter.Body.setVelocity(ball, { x: 0, y: 0 });
     }
   }
 
-  function drawHead() {
-    if (!head.inWorld) return;
-    p.fill(255);
-    p.noStroke();
-    p.circle(head.body.position.x, head.body.position.y, head.radius * 2);
+  // ---- Drawing -----------------------------------------------------------------
+
+  // Fill with even-odd so gaps enclosed by the body (e.g. hands on hips) stay as holes
+  function drawOutline() {
+    const ctx = p.drawingContext;
+    ctx.beginPath();
+    for (const loop of outline) {
+      ctx.moveTo(loop[0].x, loop[0].y);
+      for (let i = 1; i < loop.length; i++) ctx.lineTo(loop[i].x, loop[i].y);
+      ctx.closePath();
+    }
+    ctx.fillStyle = "rgba(255, 255, 255, 0.35)";
+    ctx.fill("evenodd");
+    ctx.strokeStyle = "rgba(255, 255, 255, 0.95)";
+    ctx.lineWidth = 2;
+    ctx.stroke();
   }
 
-  function drawTorso() {
-    if (!torso.inWorld) return;
-    p.fill(255);
-    p.noStroke();
-    p.beginShape();
-    for (const v of torso.body.vertices) p.vertex(v.x, v.y);
-    p.endShape(p.CLOSE);
-  }
-
-  function drawBones() {
-    p.fill(255);
-    p.noStroke();
-    for (const bone of bones) {
-      if (!bone.inWorld) continue;
-      p.beginShape();
-      for (const v of bone.body.vertices) p.vertex(v.x, v.y);
-      p.endShape(p.CLOSE);
+  function drawSkeleton() {
+    p.stroke(255, 255, 255, 140);
+    p.strokeWeight(1.5);
+    for (const [a, b] of LIMB_CONNECTIONS) {
+      if (smoothed[a].visible && smoothed[b].visible) p.line(smoothed[a].x, smoothed[a].y, smoothed[b].x, smoothed[b].y);
     }
   }
 
@@ -358,7 +312,7 @@ new p5((p) => {
     p.fill(57, 255, 20);
     p.noStroke();
     for (const kp of smoothed.slice(FIRST_BODY_KEYPOINT)) {
-      if (kp.visible) p.circle(kp.x, kp.y, 12);
+      if (kp.visible) p.circle(kp.x, kp.y, 8);
     }
   }
 
@@ -385,12 +339,12 @@ new p5((p) => {
   p.draw = () => {
     // Simulation runs the same in both views; only the drawing differs.
     updateSmoothedKeypoints(poses[0] ?? null);
-    updateBones();
+    parts = buildParts();
+    updateColliders();
     spawnBalls();
-    updateTorso();
-    updateHead();
+    ejectBallsFromBody();
     applyNoiseDrift();
-    // Cap the step so a slow frame doesn't let balls tunnel through bones
+    // Cap the step so a slow frame doesn't let balls tunnel through the body
     Matter.Engine.update(engine, Math.min(p.deltaTime, 1000 / 60));
     cullBalls();
 
@@ -400,12 +354,13 @@ new p5((p) => {
       return;
     }
 
+    outline = traceOutline(parts, { cell: OUTLINE_CELL, blend: OUTLINE_BLEND, smoothing: OUTLINE_SMOOTHING });
+
     p.background(20);
     if (cameraReady) p.image(video, 0, 0, W, H);
+    drawOutline();
     drawBalls();
-    drawTorso();
-    drawHead();
-    drawBones();
+    drawSkeleton();
     drawJoints();
     drawStatus();
   };
