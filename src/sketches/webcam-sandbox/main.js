@@ -1,20 +1,31 @@
 import p5 from "p5";
 import ml5 from "ml5";
 import Matter from "matter-js";
+import { OneEuroFilter } from "./oneEuroFilter.js";
 
 new p5((p) => {
   const W = 640;
   const H = 480;
   const BONE_THICKNESS = 8;
-  const MIN_CONFIDENCE = 0.5;
+
+  // Pose stabilisation
+  // SINGLEPOSE_THUNDER is the most accurate MoveNet model (slower than the default MULTIPOSE_LIGHTNING).
+  const MODEL_TYPE = "SINGLEPOSE_THUNDER";
+  const SHOW_CONFIDENCE = 0.4;  // a hidden keypoint must reach this to appear...
+  const HIDE_CONFIDENCE = 0.2;  // ...but a visible one stays until it drops below this (hysteresis)
+  const HOLD_MS = 400;          // keep a lost keypoint at its last position for this long before hiding it
+  // One Euro filter on keypoint positions (pixels): steady when still, responsive when moving
+  const FILTER_MIN_CUTOFF = 1.0;  // Hz. Lower = steadier when still, but laggier
+  const FILTER_BETA = 0.02;       // Higher = less lag on fast movement
+  const FILTER_D_CUTOFF = 1.0;    // Hz. Smoothing of the speed estimate
 
   // Rain
   const BALL_RADIUS = 3;
   const MAX_BALLS = 300;        // performance cap
   const SPAWN_PER_FRAME = 1;
-  const NOISE_SCALE = 0.005;    // spatial scale of the Perlin drift field
-  const NOISE_TIME = 0.0004;    // how fast the drift field changes (per ms)
-  const NOISE_FORCE = 0.0005;   // max sideways push per unit mass (gravity is 0.0005 at GRAVITY 0.5)
+  const NOISE_SCALE = 0.00005;    // spatial scale of the Perlin drift field
+  const NOISE_TIME = 0.000004;    // how fast the drift field changes (per ms)
+  const NOISE_FORCE = 0.00005;   // max sideways push per unit mass (gravity is 0.0005 at GRAVITY 0.5)
   const GRAVITY = 0.3;          // Matter default is 1
 
   // MoveNet keypoints 0-4 are the face (nose, eyes, ears); only body keypoints are used.
@@ -31,9 +42,22 @@ new p5((p) => {
   let video;
   let bodyPose;
   let poses = [];
+  let poseCount = 0;      // increments on every detection result
+  let poseTime = 0;       // ms timestamp of the latest result
   let cameraReady = false;
   let modelReady = false;
   let statusMessage = "Requesting camera access...";
+
+  // Smoothed keypoints, one per MoveNet keypoint: { x, y, visible, lastSeen }
+  const makeFilter = () => new OneEuroFilter({
+    minCutoff: FILTER_MIN_CUTOFF, beta: FILTER_BETA, dCutoff: FILTER_D_CUTOFF,
+  });
+  const smoothed = Array.from({ length: 17 }, () => ({
+    x: 0, y: 0, visible: false, lastSeen: -Infinity,
+    fx: makeFilter(), fy: makeFilter(),
+  }));
+  let lastFilteredCount = 0;
+  let lastFilteredTime = 0;
 
   let engine;
   // One static Matter body per skeleton connection, moved each frame to follow the pose.
@@ -79,7 +103,11 @@ new p5((p) => {
   }
 
   function startDetection() {
-    bodyPose.detectStart(video, (results) => { poses = results; });
+    bodyPose.detectStart(video, (results) => {
+      poses = results;
+      poseCount++;
+      poseTime = p.millis();
+    });
   }
 
   p.setup = () => {
@@ -92,7 +120,7 @@ new p5((p) => {
       inWorld: false,
     }));
 
-    bodyPose = ml5.bodyPose("MoveNet", { flipped: true }, () => {
+    bodyPose = ml5.bodyPose("MoveNet", { flipped: true, modelType: MODEL_TYPE }, () => {
       modelReady = true;
       if (cameraReady) { statusMessage = ""; startDetection(); }
     });
@@ -106,17 +134,51 @@ new p5((p) => {
     video.hide();
   };
 
-  // Move, rotate and stretch each bone body to match the current pose.
-  // Bones whose keypoints aren't confident are taken out of the world.
-  function updateBones(pose) {
+  // Smooth the raw pose into `smoothed`:
+  // - One Euro filter on position, run once per new detection result (not per drawn frame,
+  //   or repeated samples would read as "standing still" and over-smooth movement)
+  // - confidence hysteresis so keypoints near the threshold don't flicker on and off
+  // - a short hold so a keypoint briefly lost by the model stays where it was
+  function updateSmoothedKeypoints(pose) {
+    const now = p.millis();
+    const isNewResult = poseCount !== lastFilteredCount;
+    const dt = (poseTime - lastFilteredTime) / 1000;
+    if (isNewResult) {
+      lastFilteredCount = poseCount;
+      lastFilteredTime = poseTime;
+    }
+
+    smoothed.forEach((sk, i) => {
+      const raw = pose?.keypoints[i];
+      const threshold = sk.visible ? HIDE_CONFIDENCE : SHOW_CONFIDENCE;
+
+      if (raw && raw.confidence > threshold) {
+        if (!sk.visible) {
+          // Reappearing: restart the filter so it snaps rather than sliding in from the old position
+          sk.fx.reset();
+          sk.fy.reset();
+        }
+        if (isNewResult || !sk.visible) {
+          sk.x = sk.fx.filter(raw.x, dt);
+          sk.y = sk.fy.filter(raw.y, dt);
+        }
+        sk.visible = true;
+        sk.lastSeen = now;
+      } else if (now - sk.lastSeen > HOLD_MS) {
+        sk.visible = false;
+      }
+    });
+  }
+
+  // Move, rotate and stretch each bone body to match the smoothed pose.
+  // Bones whose keypoints aren't visible are taken out of the world.
+  function updateBones() {
     SKELETON_CONNECTIONS.forEach(([a, b], i) => {
       const bone = bones[i];
-      const kpA = pose?.keypoints[a];
-      const kpB = pose?.keypoints[b];
-      const visible = kpA && kpB &&
-        kpA.confidence > MIN_CONFIDENCE && kpB.confidence > MIN_CONFIDENCE;
+      const kpA = smoothed[a];
+      const kpB = smoothed[b];
 
-      if (!visible) {
+      if (!kpA.visible || !kpB.visible) {
         if (bone.inWorld) { Matter.Composite.remove(engine.world, bone.body); bone.inWorld = false; }
         return;
       }
@@ -147,12 +209,11 @@ new p5((p) => {
     }
   }
 
-  function drawJoints(pose) {
-    if (!pose) return;
+  function drawJoints() {
     p.fill(57, 255, 20);
     p.noStroke();
-    for (const kp of pose.keypoints.slice(FIRST_BODY_KEYPOINT)) {
-      if (kp.confidence > MIN_CONFIDENCE) p.circle(kp.x, kp.y, 12);
+    for (const kp of smoothed.slice(FIRST_BODY_KEYPOINT)) {
+      if (kp.visible) p.circle(kp.x, kp.y, 12);
     }
   }
 
@@ -160,8 +221,8 @@ new p5((p) => {
     p.background(20);
     if (cameraReady) p.image(video, 0, 0, W, H);
 
-    const pose = poses[0] ?? null;
-    updateBones(pose);
+    updateSmoothedKeypoints(poses[0] ?? null);
+    updateBones();
     spawnBalls();
     applyNoiseDrift();
     // Cap the step so a slow frame doesn't let balls tunnel through bones
@@ -170,7 +231,7 @@ new p5((p) => {
 
     drawBalls();
     drawBones();
-    drawJoints(pose);
+    drawJoints();
 
     if (statusMessage) {
       p.fill(255);
