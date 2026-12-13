@@ -30,9 +30,12 @@ new p5((p) => {
 
   // MoveNet keypoints 0-4 are the face (nose, eyes, ears); only body keypoints are used.
   const FIRST_BODY_KEYPOINT = 5;
+  // Torso is one solid convex polygon (shoulders + hips) rather than four bones,
+  // so there's no hollow inside for balls to get trapped in.
+  const TORSO_KEYPOINTS = [5, 6, 12, 11];
+  const MIN_TORSO_AREA = 100;   // px². Smaller (e.g. side-on, collapsed) torsos are dropped
+  // Arm and leg bones
   const SKELETON_CONNECTIONS = [
-    // torso
-    [5,6],[5,11],[6,12],[11,12],
     // arms
     [5,7],[7,9],[6,8],[8,10],
     // legs
@@ -64,6 +67,8 @@ new p5((p) => {
   // { body, length, inWorld }
   let bones = [];
   let balls = [];
+  // Solid torso body; its vertices are rebuilt every frame from the smoothed keypoints
+  let torso = { body: null, inWorld: false };
 
   function spawnBalls() {
     for (let i = 0; i < SPAWN_PER_FRAME && balls.length < MAX_BALLS; i++) {
@@ -119,6 +124,7 @@ new p5((p) => {
       length: 1,
       inWorld: false,
     }));
+    torso.body = Matter.Bodies.rectangle(0, 0, 1, 1, { isStatic: true });
 
     bodyPose = ml5.bodyPose("MoveNet", { flipped: true, modelType: MODEL_TYPE }, () => {
       modelReady = true;
@@ -198,6 +204,73 @@ new p5((p) => {
     });
   }
 
+  // Rebuild the torso polygon from whichever shoulder/hip keypoints are visible.
+  // Taking the convex hull keeps it a valid convex shape in any orientation
+  // (upside down, side-on, or left/right swapped), which Matter needs for collisions.
+  function updateTorso() {
+    const points = TORSO_KEYPOINTS
+      .map((i) => smoothed[i])
+      .filter((kp) => kp.visible)
+      .map(({ x, y }) => ({ x, y }));
+
+    const hull = points.length >= 3 ? Matter.Vertices.hull(points) : null;
+    if (!hull || hull.length < 3 || Matter.Vertices.area(hull) < MIN_TORSO_AREA) {
+      if (torso.inWorld) { Matter.Composite.remove(engine.world, torso.body); torso.inWorld = false; }
+      return;
+    }
+
+    Matter.Vertices.clockwiseSort(hull);
+    Matter.Body.setVertices(torso.body, hull);
+    Matter.Body.setStatic(torso.body, true); // setVertices() recomputes mass; restore infinite static mass
+    Matter.Body.setPosition(torso.body, Matter.Vertices.centre(hull));
+
+    if (!torso.inWorld) { Matter.Composite.add(engine.world, torso.body); torso.inWorld = true; }
+
+    ejectBallsFromTorso();
+  }
+
+  // If the torso moves or grows over a ball, put the ball straight back outside the nearest edge
+  // instead of leaving the physics solver to slowly push it out.
+  function ejectBallsFromTorso() {
+    const verts = torso.body.vertices;
+    const centre = torso.body.position;
+    for (const ball of balls) {
+      if (!Matter.Vertices.contains(verts, ball.position)) continue;
+
+      // Nearest point on the polygon's boundary
+      let best = null;
+      for (let i = 0; i < verts.length; i++) {
+        const a = verts[i];
+        const b = verts[(i + 1) % verts.length];
+        const abx = b.x - a.x, aby = b.y - a.y;
+        const t = Math.max(0, Math.min(1,
+          ((ball.position.x - a.x) * abx + (ball.position.y - a.y) * aby) / (abx * abx + aby * aby)));
+        const q = { x: a.x + abx * t, y: a.y + aby * t };
+        const d = Math.hypot(ball.position.x - q.x, ball.position.y - q.y);
+        if (!best || d < best.d) best = { q, d };
+      }
+
+      // Push outward: away from the ball's centre, or away from the torso centre if they coincide
+      let dx = best.q.x - ball.position.x, dy = best.q.y - ball.position.y;
+      if (best.d < 1e-6) { dx = best.q.x - centre.x; dy = best.q.y - centre.y; }
+      const len = Math.hypot(dx, dy) || 1;
+      Matter.Body.setPosition(ball, {
+        x: best.q.x + (dx / len) * (BALL_RADIUS + 0.5),
+        y: best.q.y + (dy / len) * (BALL_RADIUS + 0.5),
+      });
+      Matter.Body.setVelocity(ball, { x: 0, y: 0 });
+    }
+  }
+
+  function drawTorso() {
+    if (!torso.inWorld) return;
+    p.fill(255);
+    p.noStroke();
+    p.beginShape();
+    for (const v of torso.body.vertices) p.vertex(v.x, v.y);
+    p.endShape(p.CLOSE);
+  }
+
   function drawBones() {
     p.fill(255);
     p.noStroke();
@@ -224,12 +297,14 @@ new p5((p) => {
     updateSmoothedKeypoints(poses[0] ?? null);
     updateBones();
     spawnBalls();
+    updateTorso();
     applyNoiseDrift();
     // Cap the step so a slow frame doesn't let balls tunnel through bones
     Matter.Engine.update(engine, Math.min(p.deltaTime, 1000 / 60));
     cullBalls();
 
     drawBalls();
+    drawTorso();
     drawBones();
     drawJoints();
 
