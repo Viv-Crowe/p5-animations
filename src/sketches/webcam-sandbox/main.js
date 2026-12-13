@@ -58,6 +58,11 @@ new p5((p) => {
   let modelReady = false;
   let statusMessage = "Requesting camera access...";
 
+  // View mode, toggled with the spacebar:
+  //   "live" = balls only, on black
+  //   "dev"  = webcam, skeleton/collider shapes and balls, plus status text
+  let viewMode = "dev";
+
   // Smoothed keypoints, one per MoveNet keypoint: { x, y, visible, lastSeen }
   const makeFilter = () => new OneEuroFilter({
     minCutoff: FILTER_MIN_CUTOFF, beta: FILTER_BETA, dCutoff: FILTER_D_CUTOFF,
@@ -357,10 +362,28 @@ new p5((p) => {
     }
   }
 
-  p.draw = () => {
-    p.background(20);
-    if (cameraReady) p.image(video, 0, 0, W, H);
+  p.keyPressed = () => {
+    if (p.key === " ") {
+      viewMode = viewMode === "dev" ? "live" : "dev";
+      return false; // stop the browser scrolling the page
+    }
+  };
 
+  function drawStatus() {
+    p.fill(255);
+    p.noStroke();
+    if (statusMessage) {
+      p.textAlign(p.CENTER, p.CENTER);
+      p.textSize(18);
+      p.text(statusMessage, W / 2, H / 2);
+    }
+    p.textAlign(p.LEFT, p.TOP);
+    p.textSize(12);
+    p.text("DEV  [space] live view", 8, 8);
+  }
+
+  p.draw = () => {
+    // Simulation runs the same in both views; only the drawing differs.
     updateSmoothedKeypoints(poses[0] ?? null);
     updateBones();
     spawnBalls();
@@ -371,18 +394,19 @@ new p5((p) => {
     Matter.Engine.update(engine, Math.min(p.deltaTime, 1000 / 60));
     cullBalls();
 
+    if (viewMode === "live") {
+      p.background(0);
+      drawBalls();
+      return;
+    }
+
+    p.background(20);
+    if (cameraReady) p.image(video, 0, 0, W, H);
     drawBalls();
     drawTorso();
     drawHead();
     drawBones();
     drawJoints();
-
-    if (statusMessage) {
-      p.fill(255);
-      p.noStroke();
-      p.textAlign(p.CENTER, p.CENTER);
-      p.textSize(18);
-      p.text(statusMessage, W / 2, H / 2);
-    }
+    drawStatus();
   };
 });
