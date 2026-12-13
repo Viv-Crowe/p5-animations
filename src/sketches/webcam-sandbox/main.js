@@ -8,6 +8,14 @@ new p5((p) => {
   const BONE_THICKNESS = 8;
   const MIN_CONFIDENCE = 0.5;
 
+  // Rain
+  const BALL_RADIUS = 6;
+  const MAX_BALLS = 300;        // performance cap
+  const SPAWN_PER_FRAME = 2;
+  const NOISE_SCALE = 0.005;    // spatial scale of the Perlin drift field
+  const NOISE_TIME = 0.0004;    // how fast the drift field changes (per ms)
+  const NOISE_FORCE = 0.0005;   // max sideways push per unit mass (gravity is 0.001)
+
   const SKELETON_CONNECTIONS = [
     [0,1],[0,2],[1,3],[2,4],[5,6],[5,7],[7,9],[6,8],[8,10],
     [5,11],[6,12],[11,12],[11,13],[13,15],[12,14],[14,16],
@@ -24,6 +32,44 @@ new p5((p) => {
   // One static Matter body per skeleton connection, moved each frame to follow the pose.
   // { body, length, inWorld }
   let bones = [];
+  let balls = [];
+
+  function spawnBalls() {
+    for (let i = 0; i < SPAWN_PER_FRAME && balls.length < MAX_BALLS; i++) {
+      const ball = Matter.Bodies.circle(p.random(W), -BALL_RADIUS, BALL_RADIUS, {
+        restitution: 0.6,
+        friction: 0.05,
+        frictionAir: 0.01,
+      });
+      Matter.Composite.add(engine.world, ball);
+      balls.push(ball);
+    }
+  }
+
+  // Push each ball sideways using a Perlin noise field so the rain drifts as it falls.
+  function applyNoiseDrift() {
+    const t = p.millis() * NOISE_TIME;
+    for (const ball of balls) {
+      const n = p.noise(ball.position.x * NOISE_SCALE, ball.position.y * NOISE_SCALE, t);
+      Matter.Body.applyForce(ball, ball.position, { x: (n - 0.5) * 2 * NOISE_FORCE * ball.mass, y: 0 });
+    }
+  }
+
+  // Remove balls that have left the canvas.
+  function cullBalls() {
+    balls = balls.filter((ball) => {
+      const { x, y } = ball.position;
+      const off = y > H + BALL_RADIUS * 2 || x < -50 || x > W + 50;
+      if (off) Matter.Composite.remove(engine.world, ball);
+      return !off;
+    });
+  }
+
+  function drawBalls() {
+    p.fill(120, 200, 255);
+    p.noStroke();
+    for (const ball of balls) p.circle(ball.position.x, ball.position.y, BALL_RADIUS * 2);
+  }
 
   function startDetection() {
     bodyPose.detectStart(video, (results) => { poses = results; });
@@ -109,8 +155,13 @@ new p5((p) => {
 
     const pose = poses[0] ?? null;
     updateBones(pose);
-    Matter.Engine.update(engine, p.deltaTime);
+    spawnBalls();
+    applyNoiseDrift();
+    // Cap the step so a slow frame doesn't let balls tunnel through bones
+    Matter.Engine.update(engine, Math.min(p.deltaTime, 1000 / 60));
+    cullBalls();
 
+    drawBalls();
     drawBones();
     drawJoints(pose);
 
